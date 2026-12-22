@@ -35,8 +35,8 @@ def sample():
 # ---- JSON from chatbots
 
 def test_valid_json_is_not_changed():
-    text = REVIEW.read_text(encoding="utf-8").strip()
-    assert json.loads(mr.repair_json(text)) == json.loads(text)
+    text = REVIEW.read_text(encoding="utf-8")
+    assert mr.load_json(text) == json.loads(text)
 
 
 @pytest.mark.parametrize("tex", [r"\beta", r"\frac{a}{b}", r"\nabla u", r"\rho", r"\tau \le \theta", r"\underline{x}", r"\gamma"])
@@ -54,6 +54,24 @@ def test_real_newlines_survive():
 def test_fences_chatter_and_trailing_commas():
     raw = 'Here is the review:\n```json\n{"issues":[{"title":"a, ]","marks":[],},],}\n```\nHope it helps!'
     assert mr.parse_review(raw)[0].issues[0].title == "a, ]"
+
+
+@pytest.mark.parametrize("before, after", [
+    ("Review of [paper.pdf] {draft}:\n", ""), ("", "\nSee [1] and {x}."), ('Format: {"a": 1}\n', "\n```\n")])
+def test_brackets_around_the_json(before, after):
+    raw = before + '{"issues":[{"title":"t {[","marks":[]}]}' + after
+    assert mr.parse_review(raw)[0].issues[0].title == "t {["
+
+
+def test_truncated_answer_is_not_read_partially():
+    raw = '{"issues":[{"title":"a","marks":[{"page":1,"note":"n"}]},{"title":"b","marks":[{"page":2}'
+    with pytest.raises(mr.ReviewError, match="not valid JSON"):
+        mr.parse_review(raw)
+
+
+def test_example_in_the_prompt_is_valid():
+    review, warnings = mr.parse_review((ROOT / "PROMPT.md").read_text(encoding="utf-8"))
+    assert len(review.marks) == 2 and not warnings
 
 
 def test_guessed_values_are_reported():
@@ -93,6 +111,11 @@ def test_typographic_differences(sample):
 def test_small_misquote_is_fuzzy(sample):
     m = locate(sample, page=2, quote="the error drops by the factor of two")
     assert m.status == "fuzzy" and m.rects
+
+
+def test_occurrence_beyond_the_last_is_reported(sample):
+    m = locate(sample, page=2, quote="the error drops by a factor of two", occurrence=5)
+    assert m.rects and "only 1" in m.detail
 
 
 def test_invented_quote_is_missing(sample):
@@ -194,6 +217,31 @@ def test_check_writes_a_fix_prompt(tmp_path, capsys):
     f.write_text(one_mark(quote="needs no linear solver"), encoding="utf-8")
     assert mr.main([str(SAMPLE), str(f), "-o", str(tmp_path / "out"), "--check"]) == 0
     assert not (tmp_path / "out" / "fix-prompt.txt").exists()
+
+
+def test_broken_json_prompt_does_not_ask_to_delete_findings(tmp_path):
+    f = tmp_path / "r.json"
+    f.write_text('{"issues":[{"title":"a "quoted" word"}]}', encoding="utf-8")
+    assert mr.main([str(SAMPLE), str(f), "-o", str(tmp_path / "out")]) == 2
+    prompt = (tmp_path / "out" / "fix-prompt.txt").read_text(encoding="utf-8")
+    assert "not valid JSON" in prompt and "delete" not in prompt
+
+
+def test_browser_that_does_not_start_is_a_clear_error(tmp_path, capsys):
+    args = [str(SAMPLE), str(REVIEW), "-o", str(tmp_path / "out"), "--browser", str(tmp_path / "nope")]
+    assert mr.main(args) == 2
+    assert "the browser failed" in capsys.readouterr().err
+
+
+def test_broken_browser_does_not_trigger_a_download(monkeypatch):
+    class Playwright:
+        class chromium:
+            @staticmethod
+            def launch(**kw):
+                raise mr.BrowserError("Host system is missing dependencies" if not kw else "chrome is not found")
+    monkeypatch.setattr(mr.subprocess, "run", lambda *a, **k: pytest.fail("download started"))
+    with pytest.raises(mr.BrowserError, match="missing dependencies"):
+        mr.launch(Playwright, None)
 
 
 def test_full_run_cyrillic_missing_quote_and_long_note(tmp_path):

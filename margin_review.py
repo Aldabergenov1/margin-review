@@ -31,6 +31,8 @@ from pathlib import Path
 
 import pymupdf
 from markdown_it import MarkdownIt
+from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import sync_playwright
 from rapidfuzz import fuzz
 
 # ---------------------------------------------------------------- constants
@@ -80,20 +82,33 @@ _N_COMMANDS = re.compile(
     r"(?![A-Za-z])")
 
 
-def repair_json(text: str) -> str:
-    """Fix what chatbots commonly get wrong: code fences, trailing commas and
-    LaTeX with single backslashes. Correct JSON passes through unchanged.
+def load_json(text: str):
+    """Find the review in a chatbot's answer and parse it. Text and code fences around the
+    JSON are skipped, trailing commas and LaTeX with single backslashes are repaired.
+    Correct JSON is read as is.
+    """
+    pos = 0
+    while start := re.compile(r'\{\s*"|\[\s*\{').search(text, pos):
+        repaired, pos = _repair_value(text, start.start())
+        try:
+            data = json.loads(repaired, strict=False)
+        except json.JSONDecodeError as e:
+            around = e.doc[max(0, e.pos - 60):e.pos + 60].replace("\n", " ")
+            raise ReviewError(f"the review is not valid JSON: {e.msg}, near: ...{around}...") from None
+        if isinstance(data, list):
+            data = {"issues": data}
+        if data.get("issues"):
+            return data
+    raise ReviewError('there is no JSON with a non-empty "issues" list in the review file')
+
+
+def _repair_value(text: str, start: int) -> tuple[str, int]:
+    """The JSON value that begins at start, repaired, and the position after it.
 
     `"$\\beta$"` written with one backslash is legal JSON (\\b is backspace), so
     this has to run before parsing and not only after a parse error.
     """
-    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
-    end = max(text.rfind("}"), text.rfind("]"))
-    if not starts or end < 0:
-        raise ReviewError("there is no JSON object in the review file")
-    text = text[min(starts):end + 1]
-
-    out, i, in_str, in_math = [], 0, False, False
+    out, i, depth, in_str, in_math = [], start, 0, False, False
     while i < len(text):
         c = text[i]
         if not in_str:
@@ -102,8 +117,11 @@ def repair_json(text: str) -> str:
             elif c == "," and re.match(r"\s*[}\]]", text[i + 1:]):
                 i += 1
                 continue
+            depth += (c in "{[") - (c in "}]")
             out.append(c)
             i += 1
+            if depth == 0:
+                break
             continue
         if c == '"':
             in_str = False
@@ -135,7 +153,7 @@ def repair_json(text: str) -> str:
             continue
         out.append(c)
         i += 1
-    return "".join(out)
+    return "".join(out), i
 
 
 @dataclass
@@ -197,16 +215,10 @@ def _int(v, default: int) -> int:
 
 def parse_review(text: str) -> tuple[Review, list[str]]:
     """Return the review and a list of warnings about values that were guessed."""
-    try:
-        data = json.loads(repair_json(text), strict=False)
-    except json.JSONDecodeError as e:
-        around = e.doc[max(0, e.pos - 60):e.pos + 60].replace("\n", " ")
-        raise ReviewError(f"the review is not valid JSON: {e.msg}, near: ...{around}...") from None
-    if isinstance(data, list):
-        data = {"issues": data}
-    raw_issues = data.get("issues")
-    if not isinstance(raw_issues, list) or not raw_issues:
-        raise ReviewError('the review has no "issues" list, or the list is empty')
+    data = load_json(text)
+    raw_issues = data["issues"]
+    if not isinstance(raw_issues, list):
+        raise ReviewError('"issues" is not a list')
 
     warnings, issues = [], []
     for num, ri in enumerate(raw_issues, 1):
@@ -423,7 +435,9 @@ def locate(marks: list[Mark], pages: list[PageText]) -> None:
                 s = hits[min(m.occurrence, len(hits)) - 1]
                 m.rects = pages[p - 1].rects(s, s + len(needle))
                 m.status, m.page = "exact" if p == asked else "moved", p
-                if len(hits) > 1 and m.occurrence == 1:
+                if m.occurrence > len(hits):
+                    m.detail = f"occurrence {m.occurrence} asked, only {len(hits)} on the page, the last one is used"
+                elif len(hits) > 1 and m.occurrence == 1:
                     m.detail = f"{len(hits)} matches on the page, the first one is used"
                 break
         if m.rects:
@@ -446,7 +460,15 @@ def locate(marks: list[Mark], pages: list[PageText]) -> None:
         m.status = "missing"
 
 
-def fix_prompt(problems: list[str]) -> str:
+def format_fix_prompt(error: str) -> str:
+    return (
+        f"Your review could not be read: {error}\n\n"
+        "Return the same review again as one complete, valid JSON object in the format from the "
+        "instructions. Do not change the findings, quotes or notes. Usual causes: a double quote inside "
+        "a string that is not escaped as \\\", a missing comma, or an answer that was cut off before the end.\n")
+
+
+def quote_fix_prompt(problems: list[str]) -> str:
     listed = "\n".join(f"- {p}" for p in problems)
     return (
         "The review JSON you produced has problems:\n\n"
@@ -509,13 +531,18 @@ document.querySelectorAll('.math').forEach(e=>katex.render(e.textContent,e,
 # ---------------------------------------------------------------- browser
 
 def launch(p, path: str | None):
+    """A Chromium-based browser: the given one, else an installed one, else a downloaded one."""
     if path:
         return p.chromium.launch(executable_path=path)
+    broken = []
     for kw in ({}, {"channel": "chrome"}, {"channel": "msedge"}):
         try:
             return p.chromium.launch(**kw)
-        except Exception:
-            pass
+        except BrowserError as e:
+            if not re.search(r"executable doesn't exist|is not found", str(e), re.I):
+                broken.append(e)
+    if broken:                      # installed but does not start: a download would not help
+        raise broken[0]
     print("No Chrome, Edge or Chromium found. Downloading a headless Chromium for Playwright, once...")
     r = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"])
     if r.returncode:
@@ -769,16 +796,16 @@ def run(args) -> int:
     prompt_file = outdir / "fix-prompt.txt"
     src = open_pdf(pdf)
 
-    def save_prompt(problems):
+    def save_prompt(prompt):
         outdir.mkdir(parents=True, exist_ok=True)
-        prompt_file.write_text(fix_prompt(problems), encoding="utf-8")
+        prompt_file.write_text(prompt, encoding="utf-8")
         print(f"  paste this into the same chat to get a corrected JSON: {prompt_file}")
 
     try:
         review, warnings = parse_review(raw)
     except ReviewError as e:
         print(f"error: {e}")
-        save_prompt([str(e)])
+        save_prompt(format_fix_prompt(str(e)))
         return 2
     for w in warnings:
         print(f"warning: {w}")
@@ -802,8 +829,8 @@ def run(args) -> int:
         print(f"  {m.label}: NOT FOUND, page {m.page}: {m.quote or m.equation}")
     print(f"{len(review.issues)} issues, {len(marks)} marks, {len(missing)} not found")
     if missing:
-        save_prompt([f'mark {m.label}, page {stated[id(m)]}: not found in the PDF: "{m.quote or m.equation}"'
-                     + (f" ({m.detail})" if m.detail else "") for m in missing])
+        save_prompt(quote_fix_prompt([f'mark {m.label}, page {stated[id(m)]}: not found in the PDF: "{m.quote or m.equation}"'
+                     + (f" ({m.detail})" if m.detail else "") for m in missing]))
     elif prompt_file.exists():
         prompt_file.unlink()
     if args.check or (args.strict and missing):
@@ -813,7 +840,6 @@ def run(args) -> int:
     kinds = {(m.issue, m.n): m.kind for m in marks}
     annotated = outdir / f"{pdf.stem}_annotated.pdf"
     results = []
-    from playwright.sync_api import sync_playwright
     with tempfile.TemporaryDirectory(prefix="margin-review-", ignore_cleanup_errors=True) as t, sync_playwright() as p:
         browser = launch(p, args.browser)
         if marks:
@@ -854,6 +880,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         return run(args)
+    except BrowserError as e:
+        print(f"error: the browser failed: {e.message.strip()[:600]}", file=sys.stderr)
+        return 2
     except (ReviewError, OSError, UnicodeDecodeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
