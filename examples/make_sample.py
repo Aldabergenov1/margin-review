@@ -1,10 +1,8 @@
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["playwright>=1.45", "pymupdf>=1.24.10", "markdown-it-py>=3.0", "rapidfuzz>=3.6"]
-# ///
 """Builds examples/sample.pdf: a two-page made-up note with deliberate mistakes.
 
 The numbers in Table 1 are real: the FTCS scheme is run below. The text around them is wrong on purpose.
+
+    uv run --with-requirements margin_review.py python examples/make_sample.py
 """
 import math
 import sys

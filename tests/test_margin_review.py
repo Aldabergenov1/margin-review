@@ -17,19 +17,13 @@ def one_mark(**mark):
     return json.dumps({"issues": [{"title": "t", "severity": "minor", "marks": [{"page": 1, "kind": "wrong", **mark}]}]})
 
 
-def pages_of(doc):
-    return [mr.PageText(p) for p in doc]
-
-
-def locate(pages, **kw):
-    m = mr.Mark(**{"issue": 1, "n": 1, "page": 1, "kind": "wrong", "note": "", **kw})
-    mr.locate([m], pages)
-    return m
+def locate(doc, **kw):
+    return mr.locate(mr.Mark(**{"issue": 1, "n": 1, "page": 1, "kind": "wrong", "note": "", **kw}), doc)
 
 
 @pytest.fixture(scope="module")
 def sample():
-    return pages_of(mr.open_pdf(SAMPLE))
+    return mr.Document(SAMPLE)
 
 
 # ---- JSON from chatbots
@@ -90,9 +84,8 @@ def test_unusable_input_is_a_clear_error(raw):
 
 def test_every_example_quote_is_exact(sample):
     review, warnings = mr.parse_review(REVIEW.read_text(encoding="utf-8"))
-    mr.locate(review.marks, sample)
     assert not warnings
-    assert [m.status for m in review.marks] == ["exact"] * len(review.marks)
+    assert {mr.locate(m, sample).status for m in review.marks} == {"exact"}
 
 
 def test_wrong_page_is_corrected(sample):
@@ -165,16 +158,22 @@ def test_reference_in_prose_is_not_the_equation():
     assert paper((60, 200, "as shown in (7) above")).equation("(7)") is None
 
 
-def test_two_columns():
-    doc = pymupdf.open()
-    page = doc.new_page()
+def test_badges_stand_at_the_edge_of_their_column(tmp_path):
+    pdf = pymupdf.open()
+    page = pdf.new_page()
     text = "Some words that fill the column from edge to edge so that it looks like a paper. " * 5
     page.insert_textbox((50, 60, 290, 300), text + "leftmark", fontsize=10)
     page.insert_textbox((310, 60, 550, 300), text + "rightmark", fontsize=10)
-    pt = mr.PageText(page)
-    left, right = locate([pt], quote="leftmark"), locate([pt], quote="rightmark")
-    assert pt.column(left.rects[0])[0] < 60
-    assert 300 < pt.column(right.rects[0])[0] < 320
+    pdf.save(tmp_path / "two.pdf")
+    doc = mr.Document(tmp_path / "two.pdf")
+    assert locate(doc, quote="leftmark").badge_x < 60
+    assert 300 < locate(doc, quote="rightmark").badge_x < 320
+
+
+def test_quote_used_when_the_equation_is_missing(sample):
+    quote = "since the stability condition is still satisfied"
+    both, plain = locate(sample, page=2, quote=quote, equation="(99)"), locate(sample, page=2, quote=quote)
+    assert both.rects == plain.rects and both.badge_x == plain.badge_x < 100
 
 
 @pytest.mark.parametrize("angle", [90, 180, 270])
@@ -184,9 +183,9 @@ def test_rotated_page(tmp_path, angle):
     page.insert_text((100, 100), "a sentence on a rotated page")
     page.set_rotation(angle)
     doc.save(tmp_path / "r.pdf")
-    src = mr.open_pdf(tmp_path / "r.pdf")
-    m = locate(pages_of(src), quote="on a rotated page")
-    assert m.status == "exact" and src[0].rect.contains(m.rects[0])
+    rotated = mr.Document(tmp_path / "r.pdf")
+    m = locate(rotated, quote="on a rotated page")
+    assert m.status == "exact" and rotated.rect(1).contains(m.rects[0])
 
 
 # ---- text to HTML

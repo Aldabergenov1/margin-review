@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
@@ -50,14 +50,14 @@ LABELS = {
         "critical": "Critical", "major": "Major", "minor": "Minor", "cosmetic": "Cosmetic",
         "wrong": "wrong", "conflict": "conflicts with another place",
         "context": "context the explanation relies on",
-        "issue": "Issue", "problem": "What is wrong", "fix": "How to fix it",
+        "problem": "What is wrong", "fix": "How to fix it",
         "summary": "Summary", "page": "p.", "not_found": "quote not found on the page",
     },
     "ru": {
         "critical": "Блокирует", "major": "Серьёзно", "minor": "Средне", "cosmetic": "Косметика",
         "wrong": "неверно", "conflict": "противоречит другому месту",
         "context": "опора: на это место ссылается объяснение",
-        "issue": "Пункт", "problem": "Что не так", "fix": "Как исправить",
+        "problem": "Что не так", "fix": "Как исправить",
         "summary": "Коротко", "page": "с.", "not_found": "цитата на странице не найдена",
     },
 }
@@ -156,8 +156,9 @@ def _repair_value(text: str, start: int) -> tuple[str, int]:
     return "".join(out), i
 
 
-@dataclass
+@dataclass(frozen=True)
 class Mark:
+    """A place in the PDF as the reviewer described it. Where it really is: see Placement."""
     issue: int
     n: int
     page: int
@@ -166,9 +167,6 @@ class Mark:
     quote: str = ""
     equation: str = ""
     occurrence: int = 1
-    rects: list = field(default_factory=list)
-    status: str = "page"      # exact | moved | fuzzy | page | missing
-    detail: str = ""
 
     @property
     def label(self) -> str:
@@ -194,18 +192,20 @@ class Review:
     issues: list
 
     @property
-    def marks(self):
+    def marks(self) -> list[Mark]:
         return [m for i in self.issues for m in i.marks]
 
+    @property
+    def kinds(self) -> dict:
+        """(issue, n) -> kind, for the [#issue.n] references."""
+        return {(m.issue, m.n): m.kind for m in self.marks}
 
-def _text(obj: dict, *names: str) -> str:
-    for name in names:
-        v = obj.get(name)
-        if isinstance(v, list):
-            v = "\n".join(f"- {x}" for x in v)
-        if v not in (None, ""):
-            return str(v).strip()
-    return ""
+
+def _text(obj: dict, name: str) -> str:
+    v = obj.get(name)
+    if isinstance(v, list):
+        v = "\n".join(f"- {x}" for x in v)
+    return "" if v is None else str(v).strip()
 
 
 def _int(v, default: int) -> int:
@@ -278,6 +278,9 @@ def _lower(s: str) -> str:
 
 
 class PageText:
+    """The text of one page with coordinates: finds quotes, equations and text columns.
+    Quotes are compared after normalize()."""
+
     def __init__(self, page):
         self.width = page.rect.width
         self.chars = []       # (char, rect, line id)
@@ -329,14 +332,14 @@ class PageText:
             return 40, self.width - 40
         return min(b.x0 for b in self.blocks), max(b.x1 for b in self.blocks)
 
-    def column(self, r) -> tuple[float, float] | None:
-        """Left and right edge of the text column that holds r; None inside figures."""
+    def column_left(self, r) -> float | None:
+        """Left edge of the text column that holds r; None inside figures."""
         cx = (r.x0 + r.x1) / 2
         wide = [b for b in self.blocks if b.width > 0.25 * self.width and b.x0 - 2 <= cx <= b.x1 + 2]
         if not wide:
             return None
         home = min(wide, key=lambda b: (not (b.y0 - 2 <= (r.y0 + r.y1) / 2 <= b.y1 + 2), b.width))
-        return home.x0, home.x1
+        return home.x0
 
     def equation(self, number: str):
         """Box around the display equation with this number, e.g. "(8)"."""
@@ -364,7 +367,6 @@ class PageText:
             if best is None or gap > best[0]:
                 best = (gap, box)
         return best[1] if best else None
-
 
     def _left_edge(self, r, peers) -> float:
         """Left edge of the column: the one most of its prose starts at."""
@@ -405,59 +407,86 @@ class PageText:
         return box
 
 
-def locate(marks: list[Mark], pages: list[PageText]) -> None:
-    """Fill rects, status and, when the quote sits elsewhere, page of every mark."""
-    for m in marks:
-        asked = m.page
-        m.page = min(max(m.page, 1), len(pages))
-        # the stated page first, then outwards: chatbots are often off by one or two
-        order = sorted(range(1, len(pages) + 1), key=lambda p: abs(p - m.page))
+class Document:
+    """The reviewed PDF together with the text of its pages. Page numbers start from 1."""
 
-        if m.equation:
-            for p in order:
-                box = pages[p - 1].equation(m.equation)
-                if box:
-                    m.rects, m.status = [box], "exact" if p == asked else "moved"
-                    m.page = p
-                    break
-            if m.rects:
-                continue
-        if not m.quote:
-            if m.equation:
-                m.status, m.detail = "missing", f"equation {m.equation} not found"
-            continue
+    def __init__(self, path: Path):
+        try:
+            self.pdf = pymupdf.open(path, filetype="pdf")
+        except Exception as e:
+            raise ReviewError(f"cannot open {path}: {e}") from None
+        if self.pdf.needs_pass:
+            raise ReviewError("the PDF is password protected")
+        for page in self.pdf:
+            if page.rotation:
+                page.remove_rotation()
+        self.name = Path(path).stem
+        self.texts = [PageText(p) for p in self.pdf]
 
-        # "start ... end": use the longest piece
-        needle = max((normalize(x) for x in re.split(r"\.\.\.|\u2026", m.quote)), key=len)
+    def text(self, number: int) -> PageText:
+        return self.texts[number - 1]
+
+    def rect(self, number: int):
+        return self.pdf[number - 1].rect
+
+    def paste(self, page, number: int) -> None:
+        """Draw page `number` in the top left corner of a page of another PDF."""
+        page.show_pdf_page(self.rect(number), self.pdf, number - 1)
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a mark ended up in the PDF."""
+    mark: Mark
+    page: int
+    status: str               # exact | moved: other page | fuzzy | page: note without a place | missing
+    rects: tuple = ()         # one per line of text; empty for "page" and "missing"
+    badge_x: float = 0        # the numbered badge goes to the left of this
+    detail: str = ""          # for the terminal and the fix prompt
+
+
+def locate(mark: Mark, doc: Document) -> Placement:
+    """Find the mark: its equation, else the exact quote, else a similar piece of text."""
+    page = min(max(mark.page, 1), len(doc.texts))
+    if not (mark.quote or mark.equation):
+        return Placement(mark, page, "page")
+    # the stated page first, then outwards: chatbots are often off by one or two
+    order = sorted(range(1, len(doc.texts) + 1), key=lambda p: abs(p - page))
+
+    def found(p: int, rects: list, status: str = "", detail: str = "") -> Placement:
+        left = doc.text(p).column_left(rects[0])
+        return Placement(mark, p, status or ("exact" if p == mark.page else "moved"), tuple(rects),
+                         rects[0].x0 if left is None else left, detail)
+
+    if mark.equation:
         for p in order:
-            hits = pages[p - 1].exact(needle)
-            if hits:
-                s = hits[min(m.occurrence, len(hits)) - 1]
-                m.rects = pages[p - 1].rects(s, s + len(needle))
-                m.status, m.page = "exact" if p == asked else "moved", p
-                if m.occurrence > len(hits):
-                    m.detail = f"occurrence {m.occurrence} asked, only {len(hits)} on the page, the last one is used"
-                elif len(hits) > 1 and m.occurrence == 1:
-                    m.detail = f"{len(hits)} matches on the page, the first one is used"
-                break
-        if m.rects:
-            continue
+            box = doc.text(p).equation(mark.equation)
+            if box:                 # the box already starts at the column edge
+                return Placement(mark, p, "exact" if p == mark.page else "moved", (box,), box.x0)
+    if not mark.quote:
+        return Placement(mark, page, "missing", detail=f"equation {mark.equation} not found")
 
-        best = None
-        for p in order:
-            f = pages[p - 1].fuzzy(needle)
-            if f and (best is None or f[0] > best[0] + 1e-9):
-                best = (*f, p)
-        if best:
-            score, s, e, p = best
-            found = pages[p - 1].text[s:e]
-            if score >= FUZZY_MIN_SCORE and len(needle) >= FUZZY_MIN_LEN:
-                m.rects, m.status, m.page = pages[p - 1].rects(s, e), "fuzzy", p
-                m.detail = f"{score:.0f}% match"
-                continue
-            if score >= 60:
-                m.detail = f'closest text, page {p}, spaces removed: "{found}"'
-        m.status = "missing"
+    # "start ... end": use the longest piece
+    needle = max((normalize(x) for x in re.split(r"\.\.\.|\u2026", mark.quote)), key=len)
+    for p in order:
+        hits = doc.text(p).exact(needle)
+        if hits:
+            detail = ""
+            if mark.occurrence > len(hits):
+                detail = f"occurrence {mark.occurrence} asked, only {len(hits)} on the page, the last one is used"
+            elif len(hits) > 1 and mark.occurrence == 1:
+                detail = f"{len(hits)} matches on the page, the first one is used"
+            start = hits[min(mark.occurrence, len(hits)) - 1]
+            return found(p, doc.text(p).rects(start, start + len(needle)), detail=detail)
+
+    close = [(*f, p) for p in order if (f := doc.text(p).fuzzy(needle))]
+    if not close:
+        return Placement(mark, page, "missing")
+    score, start, end, p = max(close, key=lambda c: c[0])       # the nearest page wins a tie
+    if score >= FUZZY_MIN_SCORE and len(needle) >= FUZZY_MIN_LEN:
+        return found(p, doc.text(p).rects(start, end), "fuzzy", f"{score:.0f}% match")
+    hint = f'closest text, page {p}, spaces removed: "{doc.text(p).text[start:end]}"' if score >= 60 else ""
+    return Placement(mark, page, "missing", detail=hint)
 
 
 def format_fix_prompt(error: str) -> str:
@@ -489,7 +518,7 @@ _MATH = re.compile(
 _REF = re.compile(r"\[#(\d+)(?:\.(\d+))?\]")
 
 
-def to_html(text: str, kinds: dict, issue: int, inline: bool = False) -> str:
+def to_html(text: str, kinds: dict, issue: int) -> str:
     """Markdown with $math$ and [#n] / [#issue.n] references. Raw HTML is escaped."""
     kept = []
 
@@ -511,8 +540,7 @@ def to_html(text: str, kinds: dict, issue: int, inline: bool = False) -> str:
 
     text = text.replace("\ue000", "").replace("\ue001", "")
     text = _REF.sub(ref, _MATH.sub(math, text))
-    out = _md.renderInline(text) if inline else _md.render(text)
-    return re.sub("\ue000(\\d+)\ue001", lambda m: kept[int(m[1])], out)
+    return re.sub("\ue000(\\d+)\ue001", lambda m: kept[int(m[1])], _md.render(text))
 
 
 BADGE_CSS = (
@@ -550,13 +578,15 @@ def launch(p, path: str | None):
     return p.chromium.launch()
 
 
-def render_cards(browser, review: Review, marks: list[Mark], kinds: dict, tmp: Path):
-    """One PDF page per card. Returns (pdf, heights in pt)."""
+def render_cards(browser, review: Review, placements: list[Placement], tmp: Path):
+    """Typeset the notes. Returns a PDF with one card per page, in the order of placements,
+    and the heights of the cards in pt."""
     titles = {i.id: i.title for i in review.issues}
-    cards = []
-    for m in marks:
+    kinds, cards = review.kinds, []
+    for pl in placements:
+        m = pl.mark
         flag = (f'<div class="nf">{html.escape(review.labels["not_found"])}: '
-                f'{html.escape(m.quote or m.equation)}</div>') if m.status == "missing" else ""
+                f'{html.escape(m.quote or m.equation)}</div>') if pl.status == "missing" else ""
         cards.append(
             f'<div class="card" style="border-color:{COLORS[m.kind]}"><div class="hd">'
             f'<span class="bd {m.kind}">{m.label}</span>'
@@ -584,14 +614,15 @@ code{{background:#eef0f2;border-radius:3px;padding:0 3px;font-size:92%}}
     heights = pg.evaluate("[...document.querySelectorAll('.card')].map(e => e.getBoundingClientRect().height)")
     if pg.evaluate("document.querySelectorAll('.math').length > 0 && !window.katex"):
         print("warning: KaTeX could not be loaded (no network?), formulas are left as LaTeX source")
-    bad = pg.evaluate("[...document.querySelectorAll('.katex-error')].map(e => e.textContent)")
+    for tex in pg.evaluate("[...document.querySelectorAll('.katex-error')].map(e => e.textContent)"):
+        print(f"warning: KaTeX cannot render: {tex}")
     pg.pdf(path=str(dst), width=f"{width}px", height=f"{int(max(heights)) + 6}px", print_background=True,
            margin=dict.fromkeys(("top", "bottom", "left", "right"), "0"))
     pg.close()
     pdf = pymupdf.open(dst)
-    if pdf.page_count != len(marks):
-        raise RuntimeError(f"expected {len(marks)} cards, the browser printed {pdf.page_count}")
-    return pdf, [h / PX for h in heights], bad
+    if pdf.page_count != len(placements):
+        raise RuntimeError(f"expected {len(placements)} cards, the browser printed {pdf.page_count}")
+    return pdf, [h / PX for h in heights]
 
 
 # ---------------------------------------------------------------- drawing
@@ -601,21 +632,19 @@ def rgb(kind: str):
     return tuple(int(c[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
 
-def draw_marks(page, pt: PageText, marks: list[Mark]) -> None:
-    """Highlights and numbered badges, in page coordinates."""
-    left_edge = pt.bounds()[0]
+def draw_marks(page, left_edge: float, placements: list[Placement]) -> None:
+    """Highlights and numbered badges. left_edge: where the text of the page starts."""
     placed = []
-    for m in marks:
-        if not m.rects:
+    for pl in placements:
+        if not pl.rects:
             continue
-        col = rgb(m.kind)
-        for r in m.rects:
+        label, col = pl.mark.label, rgb(pl.mark.kind)
+        for r in pl.rects:
             page.draw_rect(pymupdf.Rect(r.x0 - 1.5, r.y0 - 1, r.x1 + 1.5, r.y1 + 1),
                            color=col, fill=col, width=0.9, fill_opacity=0.16, stroke_opacity=0.9)
-        r0, radius = m.rects[0], 7.5
-        column = None if m.equation else pt.column(r0)      # an equation box already starts at the column edge
-        bx = (column[0] if column else r0.x0) - radius - 4
-        by = (r0.y0 + r0.y1) / 2
+        radius = 7.5
+        bx = pl.badge_x - radius - 4
+        by = (pl.rects[0].y0 + pl.rects[0].y1) / 2
         outer = bx < left_edge + 5          # free page margin on the left: shift there, else shift down
         while any(abs(bx - x) < 2 * radius + 1 and abs(by - y) < 2 * radius + 1 for x, y in placed):
             if outer and bx > 3 * radius:
@@ -625,9 +654,9 @@ def draw_marks(page, pt: PageText, marks: list[Mark]) -> None:
         bx = max(bx, radius + 1)
         placed.append((bx, by))
         page.draw_circle((bx, by), radius, color=col, fill=col)
-        size = 6.3 if len(m.label) <= 3 else 5.2
-        tw = pymupdf.get_text_length(m.label, "hebo", size)
-        page.insert_text((bx - tw / 2, by + size * 0.36), m.label, fontname="hebo", fontsize=size, color=(1, 1, 1))
+        size = 6.3 if len(label) <= 3 else 5.2
+        tw = pymupdf.get_text_length(label, "hebo", size)
+        page.insert_text((bx - tw / 2, by + size * 0.36), label, fontname="hebo", fontsize=size, color=(1, 1, 1))
 
 
 def stack(tops: list[float], heights: list[float], page_h: float) -> list[float]:
@@ -653,30 +682,31 @@ def stack(tops: list[float], heights: list[float], page_h: float) -> list[float]
     return ys
 
 
-def build_annotated(src, pages, review: Review, marks, cards, heights, path: Path) -> None:
+def build_annotated(doc: Document, placements: list[Placement], cards, heights: list[float], path: Path) -> None:
+    """Every page of doc with a margin on the right. cards, heights: from render_cards."""
     out = pymupdf.open()
-    index = {id(m): i for i, m in enumerate(marks)}
-    for pno, pt in enumerate(pages, 1):
-        w, h = src[pno - 1].rect.width, src[pno - 1].rect.height
-        here = sorted((m for m in marks if m.page == pno),
-                      key=lambda m: m.rects[0].y0 if m.rects else -1)
-        hs = [heights[index[id(m)]] for m in here]
-        ys = stack([m.rects[0].y0 - 4 if m.rects else 14 for m in here], hs, h)
+    for pno, text in enumerate(doc.texts, 1):
+        w, h = doc.rect(pno).width, doc.rect(pno).height
+        here = sorted((i for i, pl in enumerate(placements) if pl.page == pno),
+                      key=lambda i: placements[i].rects[0].y0 if placements[i].rects else -1)
+        hs = [heights[i] for i in here]
+        ys = stack([placements[i].rects[0].y0 - 4 if placements[i].rects else 14 for i in here], hs, h)
         full_h = max(h, ys[-1] + hs[-1] + 14) if here else h
         page = out.new_page(width=w + MARGIN, height=full_h)
         page.draw_rect(pymupdf.Rect(w, 0, w + MARGIN, full_h), color=None, fill=(0.955, 0.96, 0.967))
         page.draw_line((w, 0), (w, full_h), color=(0.82, 0.84, 0.87), width=0.6)
-        page.show_pdf_page(pymupdf.Rect(0, 0, w, h), src, pno - 1)
-        draw_marks(page, pt, here)
+        doc.paste(page, pno)
+        draw_marks(page, text.bounds()[0], [placements[i] for i in here])
         x = w + 9
-        for m, y, ch in zip(here, ys, hs):
-            if m.rects:
-                r = max(m.rects, key=lambda r: r.x1)        # start where no text of the quote is crossed
-                page.draw_line((r.x1 + 2, (r.y0 + r.y1) / 2), (x, y + 9), color=rgb(m.kind),
+        for i, y, ch in zip(here, ys, hs):
+            pl = placements[i]
+            if pl.rects:
+                r = max(pl.rects, key=lambda r: r.x1)       # start where no text of the quote is crossed
+                page.draw_line((r.x1 + 2, (r.y0 + r.y1) / 2), (x, y + 9), color=rgb(pl.mark.kind),
                                width=0.6, stroke_opacity=0.5, dashes="[2 1.5] 0")
-            page.show_pdf_page(pymupdf.Rect(x, y, x + CARD_W, y + ch), cards, index[id(m)],
+            page.show_pdf_page(pymupdf.Rect(x, y, x + CARD_W, y + ch), cards, i,
                                clip=pymupdf.Rect(0, 0, CARD_W, ch))
-    toc = src.get_toc()
+    toc = doc.pdf.get_toc()
     if toc:
         try:
             out.set_toc(toc)
@@ -685,27 +715,26 @@ def build_annotated(src, pages, review: Review, marks, cards, heights, path: Pat
     out.save(path, garbage=3, deflate=True)
 
 
-def screenshots(src, pages, issue: Issue):
-    """(page number, PNG bytes, width in pt) for every cluster of marks of one issue."""
-    for pno in sorted({m.page for m in issue.marks if m.rects}):
-        here = sorted((m for m in issue.marks if m.page == pno and m.rects), key=lambda m: m.rects[0].y0)
+def screenshots(doc: Document, placements: list[Placement]):
+    """(page number, PNG bytes, width in pt) for every cluster of the given marks."""
+    placed = sorted((pl for pl in placements if pl.rects), key=lambda pl: pl.rects[0].y0)
+    for pno in sorted({pl.page for pl in placed}):
+        here = [pl for pl in placed if pl.page == pno]
         clusters = []
-        for m in here:
-            top, bottom = min(r.y0 for r in m.rects), max(r.y1 for r in m.rects)
+        for pl in here:
+            top, bottom = min(r.y0 for r in pl.rects), max(r.y1 for r in pl.rects)
             if clusters and top - clusters[-1][1] < 130:
                 clusters[-1][1] = max(clusters[-1][1], bottom)
             else:
                 clusters.append([top, bottom])
-        pt = pages[pno - 1]
-        page_rect = src[pno - 1].rect
-        tmp = pymupdf.open()
-        page = tmp.new_page(width=page_rect.width, height=page_rect.height)
-        page.show_pdf_page(page.rect, src, pno - 1)
-        draw_marks(page, pt, here)
-        x0, x1 = pt.bounds()
+        copy = pymupdf.open()           # a page does not keep its document alive
+        page = copy.new_page(width=doc.rect(pno).width, height=doc.rect(pno).height)
+        doc.paste(page, pno)
+        x0, x1 = doc.text(pno).bounds()
+        draw_marks(page, x0, here)
         for top, bottom in clusters:
             y0, y1 = top - 28, bottom + 28
-            for ln in pt.lines.values():            # do not cut a line of text in half
+            for ln in doc.text(pno).lines.values():     # do not cut a line of text in half
                 if ln.y0 < y0 < ln.y1 <= top:
                     y0 = ln.y1 + 0.5
                 if bottom <= ln.y0 < y1 < ln.y1:
@@ -735,8 +764,8 @@ figure,blockquote,table,li{break-inside:avoid} figure img{width:100%} pre{white-
 """
 
 
-def build_report(src, pages, review: Review, kinds: dict) -> str:
-    lab = review.labels
+def report_html(doc: Document, review: Review, placements: list[Placement]) -> str:
+    lab, kinds = review.labels, review.kinds
 
     def level(i: Issue) -> str:
         bg, fg = SEVERITY_COLORS[i.severity]
@@ -747,7 +776,7 @@ def build_report(src, pages, review: Review, kinds: dict) -> str:
         figs = "".join(
             f'<figure><img alt="" width="{int(w * 1.3)}" src="data:image/png;base64,{base64.b64encode(png).decode()}">'
             f'<figcaption>{html.escape(lab["page"])} {pno}</figcaption></figure>'
-            for pno, png, w in screenshots(src, pages, i))
+            for pno, png, w in screenshots(doc, [pl for pl in placements if pl.mark.issue == i.id]))
         body.append(f'<section id="i{i.id}"><h2>{i.id}. {html.escape(i.title)} {level(i)}</h2>{figs}')
         for name, text in (("problem", i.problem), ("fix", i.fix)):
             if text:
@@ -774,29 +803,53 @@ def print_report(browser, src: Path, dst: Path) -> None:
     pg.close()
 
 
+def build(doc: Document, review: Review, placements: list[Placement], outdir: Path,
+          report: bool = True, browser_path: str | None = None) -> list[Path]:
+    """Write the annotated PDF and, unless report is False, the report. Returns the files written."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    written = []
+    with tempfile.TemporaryDirectory(prefix="margin-review-", ignore_cleanup_errors=True) as tmp, sync_playwright() as p:
+        browser = launch(p, browser_path)
+        if placements:
+            cards, heights = render_cards(browser, review, placements, Path(tmp))
+            annotated = outdir / f"{doc.name}_annotated.pdf"
+            build_annotated(doc, placements, cards, heights, annotated)
+            cards.close()               # Windows cannot delete an open file
+            written.append(annotated)
+        if report:
+            page, pdf = outdir / "report.html", outdir / "report.pdf"
+            page.write_text(report_html(doc, review, placements), encoding="utf-8")
+            print_report(browser, page, pdf)
+            written += [page, pdf]
+        browser.close()
+    return written
+
+
 # ---------------------------------------------------------------- command line
 
-def open_pdf(path: Path):
-    try:
-        doc = pymupdf.open(path, filetype="pdf")
-    except Exception as e:
-        raise ReviewError(f"cannot open {path}: {e}") from None
-    if doc.needs_pass:
-        raise ReviewError("the PDF is password protected")
-    for page in doc:
-        if page.rotation:
-            page.remove_rotation()
-    return doc
+def print_placements(placements: list[Placement]) -> None:
+    """List the marks a person should look at; exact matches are not mentioned."""
+    for pl in placements:
+        m = pl.mark
+        if pl.status == "missing":
+            print(f"  {m.label}: NOT FOUND, page {pl.page}: {m.quote or m.equation}")
+        elif pl.status == "fuzzy":
+            print(f"  {m.label}: page {pl.page}, approximate match, check it ({pl.detail})")
+        elif pl.status == "moved":
+            print(f"  {m.label}: found on page {pl.page}, not on {m.page}" + (f"; {pl.detail}" if pl.detail else ""))
+        elif pl.detail:
+            print(f"  {m.label}: page {pl.page}, {pl.detail}")
 
 
 def run(args) -> int:
-    pdf = Path(args.pdf)
+    """Exit code: 0 done, 1 quotes are missing (--check, --strict), 2 unusable input."""
     raw = sys.stdin.read() if args.review == "-" else Path(args.review).read_text(encoding="utf-8-sig")
+    pdf = Path(args.pdf)
     outdir = Path(args.output) if args.output else pdf.with_name(f"{pdf.stem}-review")
     prompt_file = outdir / "fix-prompt.txt"
-    src = open_pdf(pdf)
+    doc = Document(pdf)
 
-    def save_prompt(prompt):
+    def save_prompt(prompt: str) -> None:
         outdir.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text(prompt, encoding="utf-8")
         print(f"  paste this into the same chat to get a corrected JSON: {prompt_file}")
@@ -807,59 +860,30 @@ def run(args) -> int:
         print(f"error: {e}")
         save_prompt(format_fix_prompt(str(e)))
         return 2
+    if not any(t.chars for t in doc.texts):
+        warnings.append("this PDF has no text layer (a scan?), quotes cannot be located. "
+                        "Run OCR first, for example: ocrmypdf in.pdf out.pdf")
+    if not review.marks:
+        warnings.append("the review has no marks, so there is no annotated PDF")
     for w in warnings:
         print(f"warning: {w}")
 
-    pages = [PageText(p) for p in src]
-    if not any(p.chars for p in pages):
-        print("warning: this PDF has no text layer (a scan?), quotes cannot be located. "
-              "Run OCR first, for example: ocrmypdf in.pdf out.pdf")
-    marks = review.marks
-    stated = {id(m): m.page for m in marks}
-    locate(marks, pages)
-    missing = [m for m in marks if m.status == "missing"]
-    for m in marks:
-        if m.status == "moved":
-            print(f"  {m.label}: found on page {m.page}, not on {stated[id(m)]}")
-        elif m.status == "fuzzy":
-            print(f"  {m.label}: page {m.page}, approximate match, check it ({m.detail})")
-        elif m.detail and m.status != "missing":
-            print(f"  {m.label}: page {m.page}, {m.detail}")
-    for m in missing:
-        print(f"  {m.label}: NOT FOUND, page {m.page}: {m.quote or m.equation}")
-    print(f"{len(review.issues)} issues, {len(marks)} marks, {len(missing)} not found")
+    placements = [locate(m, doc) for m in review.marks]
+    missing = [pl for pl in placements if pl.status == "missing"]
+    print_placements(placements)
+    print(f"{len(review.issues)} issues, {len(placements)} marks, {len(missing)} not found")
     if missing:
-        save_prompt(quote_fix_prompt([f'mark {m.label}, page {stated[id(m)]}: not found in the PDF: "{m.quote or m.equation}"'
-                     + (f" ({m.detail})" if m.detail else "") for m in missing]))
+        save_prompt(quote_fix_prompt([
+            f'mark {pl.mark.label}, page {pl.mark.page}: not found in the PDF: "{pl.mark.quote or pl.mark.equation}"'
+            + (f" ({pl.detail})" if pl.detail else "") for pl in missing]))
     elif prompt_file.exists():
         prompt_file.unlink()
     if args.check or (args.strict and missing):
         return 1 if missing else 0
 
-    outdir.mkdir(parents=True, exist_ok=True)
-    kinds = {(m.issue, m.n): m.kind for m in marks}
-    annotated = outdir / f"{pdf.stem}_annotated.pdf"
-    results = []
-    with tempfile.TemporaryDirectory(prefix="margin-review-", ignore_cleanup_errors=True) as t, sync_playwright() as p:
-        browser = launch(p, args.browser)
-        if marks:
-            cards, heights, bad = render_cards(browser, review, marks, kinds, Path(t))
-            for tex in bad:
-                print(f"warning: KaTeX cannot render: {tex}")
-            build_annotated(src, pages, review, marks, cards, heights, annotated)
-            cards.close()
-            results.append(annotated)
-        else:
-            print("warning: the review has no marks, only the report is built")
-        if not args.no_report:
-            report = outdir / "report.html"
-            report.write_text(build_report(src, pages, review, kinds), encoding="utf-8")
-            print_report(browser, report, outdir / "report.pdf")
-            results += [report, outdir / "report.pdf"]
-        browser.close()
     print("Done:")
-    for r in results:
-        print(f"  {r}")
+    for path in build(doc, review, placements, outdir, report=not args.no_report, browser_path=args.browser):
+        print(f"  {path}")
     return 0
 
 

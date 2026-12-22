@@ -118,7 +118,7 @@ peer review.
 ## Development
 
 ```
-uv run --with pytest --with pymupdf --with playwright --with markdown-it-py --with rapidfuzz python -m pytest
+uv run --with pytest --with-requirements margin_review.py python -m pytest
 ```
 
 `examples/make_sample.py` rebuilds the sample PDF.

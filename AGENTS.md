@@ -33,12 +33,13 @@ This repository turns a PDF and a `review.json` into a PDF with review notes in 
    marks are on the right places, formulas are typeset.
 7. Tell the user where the files are and name the most serious findings in a few lines.
 
-Without uv: `pip install pymupdf playwright markdown-it-py rapidfuzz`, then `python` instead of `uv run`.
+Without uv: see "Without uv" in README.md, then `python` instead of `uv run`.
 
 ## Changing this repository
 
-- Everything is in one file on purpose: it can be run from a URL. Keep the dependency list at the top of
-  `margin_review.py` in sync with README.md, this file and the CI workflow.
+- Everything is in one file on purpose: it can be run from a URL. Dependencies are listed at the
+  top of `margin_review.py`; CI and the test command read them from there. Only the `pip install` line in
+  README.md and README.ru.md repeats them.
 - A change to the JSON format goes into `PROMPT.md`, `examples/review.json` and the tests together.
-- Tests: `uv run --with pytest --with pymupdf --with playwright --with markdown-it-py --with rapidfuzz python -m pytest`
+- Tests: `uv run --with pytest --with-requirements margin_review.py python -m pytest`
 - After a change in drawing, rebuild the sample with `-o examples/output` and look at the pages.
