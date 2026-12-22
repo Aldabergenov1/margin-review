@@ -1,0 +1,215 @@
+import json
+import sys
+from pathlib import Path
+
+import pymupdf
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import margin_review as mr  # noqa: E402
+
+SAMPLE = ROOT / "examples" / "sample.pdf"
+REVIEW = ROOT / "examples" / "review.json"
+
+
+def one_mark(**mark):
+    return json.dumps({"issues": [{"title": "t", "severity": "minor", "marks": [{"page": 1, "kind": "wrong", **mark}]}]})
+
+
+def pages_of(doc):
+    return [mr.PageText(p) for p in doc]
+
+
+def locate(pages, **kw):
+    m = mr.Mark(**{"issue": 1, "n": 1, "page": 1, "kind": "wrong", "note": "", **kw})
+    mr.locate([m], pages)
+    return m
+
+
+@pytest.fixture(scope="module")
+def sample():
+    return pages_of(mr.open_pdf(SAMPLE))
+
+
+# ---- JSON from chatbots
+
+def test_valid_json_is_not_changed():
+    text = REVIEW.read_text(encoding="utf-8").strip()
+    assert json.loads(mr.repair_json(text)) == json.loads(text)
+
+
+@pytest.mark.parametrize("tex", [r"\beta", r"\frac{a}{b}", r"\nabla u", r"\rho", r"\tau \le \theta", r"\underline{x}", r"\gamma"])
+def test_single_backslashes_in_math_survive(tex):
+    raw = '{"issues":[{"marks":[{"page":1,"note":"a $%s$ b"}]}]}' % tex
+    review, _ = mr.parse_review(raw)
+    assert review.marks[0].note == f"a ${tex}$ b"
+
+
+def test_real_newlines_survive():
+    raw = r'{"issues":[{"problem":"costs $5\nNext line $x$\n\nEnd","marks":[]}]}'
+    assert mr.parse_review(raw)[0].issues[0].problem == "costs $5\nNext line $x$\n\nEnd"
+
+
+def test_fences_chatter_and_trailing_commas():
+    raw = 'Here is the review:\n```json\n{"issues":[{"title":"a, ]","marks":[],},],}\n```\nHope it helps!'
+    assert mr.parse_review(raw)[0].issues[0].title == "a, ]"
+
+
+def test_guessed_values_are_reported():
+    review, warnings = mr.parse_review('{"issues":[{"severity":"huge","marks":[{"page":"p. 3","kind":"bad"}]}]}')
+    assert review.marks[0].page == 3 and review.marks[0].kind == "wrong"
+    assert len(warnings) == 2
+
+
+@pytest.mark.parametrize("raw", ["no json here", "{}", '{"issues":[]}', '{"issues":["x"]}', '{"issues":[{"title":"a" "b"}]}'])
+def test_unusable_input_is_a_clear_error(raw):
+    with pytest.raises(mr.ReviewError):
+        mr.parse_review(raw)
+
+
+# ---- finding quotes
+
+def test_every_example_quote_is_exact(sample):
+    review, warnings = mr.parse_review(REVIEW.read_text(encoding="utf-8"))
+    mr.locate(review.marks, sample)
+    assert not warnings
+    assert [m.status for m in review.marks] == ["exact"] * len(review.marks)
+
+
+def test_wrong_page_is_corrected(sample):
+    m = locate(sample, page=1, quote="the error drops by a factor of two")
+    assert (m.status, m.page) == ("moved", 2)
+
+
+def test_page_out_of_range(sample):
+    assert locate(sample, page=99, quote="the error drops by a factor of two").page == 2
+
+
+def test_typographic_differences(sample):
+    assert locate(sample, quote="simplest explicit finite\u2011difference\n scheme").status == "exact"
+
+
+def test_small_misquote_is_fuzzy(sample):
+    m = locate(sample, page=2, quote="the error drops by the factor of two")
+    assert m.status == "fuzzy" and m.rects
+
+
+def test_invented_quote_is_missing(sample):
+    m = locate(sample, quote="neural networks outperform every classical solver by far")
+    assert m.status == "missing" and not m.rects
+
+
+def test_equation_box(sample):
+    m = locate(sample, page=1, equation="3")
+    assert m.status == "exact"
+    assert m.rects[0].height > 20 and m.rects[0].width > 200
+
+
+def paper(*extra):
+    """Two paragraphs of prose from x=60 to x=540 and the given (x, y, text) lines."""
+    page = pymupdf.open().new_page()
+    for y in (60, 300):
+        page.insert_textbox((60, y, 540, y + 100), "Ordinary prose that fills the whole line of text. " * 12,
+                            fontsize=10, align=3)
+    for x, y, text in extra:
+        page.insert_text((x, y), text, fontsize=10)
+    return mr.PageText(page)
+
+
+def test_equation_box_starts_at_the_column_edge():
+    pt = paper((250, 200, "a = b + c + d + e + f + g + h + i + j"), (525, 200, "(1)"),
+               (250, 230, "k = l + m + n + o + p + q + r + s + t"), (525, 230, "(2)"))
+    box = pt.equation("(2)")
+    assert box.x0 < 62 and 210 < box.y0 < 225 and 230 < box.y1 < 245
+
+
+def test_dense_equations_do_not_overlap():
+    rows = [(x, y, t) for y, n in ((200, 1), (213, 2), (226, 3))
+            for x, t in ((250, "a = b + c + d + e + f + g"), (400, "(k)"), (525, f"({n})"))]
+    pt = paper(*rows, (300, 206, "i=0"), (300, 219, "i=0"))
+    boxes = [pt.equation(f"({n})") for n in (1, 2, 3)]
+    assert boxes[0].y1 <= boxes[1].y0 and boxes[1].y1 <= boxes[2].y0
+
+
+def test_equation_number_on_the_next_line():
+    pt = paper((60, 200, "a long formula that fills the column " * 2), (525, 214, "(3)"))
+    box = pt.equation("(3)")
+    assert box.y0 < 192 and box.y1 > 205
+
+
+def test_reference_in_prose_is_not_the_equation():
+    assert paper((60, 200, "as shown in (7) above")).equation("(7)") is None
+
+
+def test_two_columns():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    text = "Some words that fill the column from edge to edge so that it looks like a paper. " * 5
+    page.insert_textbox((50, 60, 290, 300), text + "leftmark", fontsize=10)
+    page.insert_textbox((310, 60, 550, 300), text + "rightmark", fontsize=10)
+    pt = mr.PageText(page)
+    left, right = locate([pt], quote="leftmark"), locate([pt], quote="rightmark")
+    assert pt.column(left.rects[0])[0] < 60
+    assert 300 < pt.column(right.rects[0])[0] < 320
+
+
+@pytest.mark.parametrize("angle", [90, 180, 270])
+def test_rotated_page(tmp_path, angle):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((100, 100), "a sentence on a rotated page")
+    page.set_rotation(angle)
+    doc.save(tmp_path / "r.pdf")
+    src = mr.open_pdf(tmp_path / "r.pdf")
+    m = locate(pages_of(src), quote="on a rotated page")
+    assert m.status == "exact" and src[0].rect.contains(m.rects[0])
+
+
+# ---- text to HTML
+
+def test_html_is_escaped_and_math_is_kept():
+    out = mr.to_html("<script>x</script> $a_b < c_d$ and $5 or $6, see [#2] and [#9], [3]", {(1, 2): "wrong"}, 1)
+    assert "<script>" not in out
+    assert '<span class="math">a_b &lt; c_d</span>' in out
+    assert "$5 or $6" in out
+    assert '<span class="bd wrong">1.2</span>' in out
+    assert "[#9]" in out and "[3]" in out
+
+
+def test_cards_do_not_overlap():
+    hs = [80, 120, 60, 200]
+    ys = mr.stack([700, 705, 710, 715], hs, 842)
+    assert all(ys[i] + hs[i] < ys[i + 1] for i in range(3))
+    assert ys[0] >= 14 and ys[-1] + hs[-1] <= 842
+
+
+# ---- whole program
+
+def test_check_writes_a_fix_prompt(tmp_path, capsys):
+    f = tmp_path / "r.json"
+    f.write_text(one_mark(quote="neural networks outperform every classical solver"), encoding="utf-8")
+    assert mr.main([str(SAMPLE), str(f), "-o", str(tmp_path / "out"), "--check"]) == 1
+    assert "neural networks" in (tmp_path / "out" / "fix-prompt.txt").read_text(encoding="utf-8")
+    f.write_text(one_mark(quote="needs no linear solver"), encoding="utf-8")
+    assert mr.main([str(SAMPLE), str(f), "-o", str(tmp_path / "out"), "--check"]) == 0
+    assert not (tmp_path / "out" / "fix-prompt.txt").exists()
+
+
+def test_full_run_cyrillic_missing_quote_and_long_note(tmp_path):
+    review = {"language": "ru", "title": "Проверка", "issues": [{
+        "title": "Заголовок", "severity": "major", "problem": "Текст $x^2$ [#1]", "fix": "> замена",
+        "marks": [
+            {"page": 1, "kind": "wrong", "quote": "needs no linear solver", "note": "Русская заметка $\\frac{a}{b}$"},
+            {"page": 2, "kind": "conflict", "quote": "такой цитаты в файле точно нет", "note": "потерялась"},
+            {"page": 2, "kind": "context", "note": "Очень длинная заметка. " * 250}]}]}
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
+    assert mr.main([str(SAMPLE), str(f), "-o", str(tmp_path / "out")]) == 0
+    doc = pymupdf.open(tmp_path / "out" / "sample_annotated.pdf")
+    assert doc.page_count == 2
+    assert "Русская заметка" in doc[0].get_text()
+    assert "потерялась" in doc[1].get_text() and "не найдена" in doc[1].get_text()
+    assert doc[1].rect.height > 850                       # the page grew to fit the long note
+    assert (tmp_path / "out" / "report.pdf").stat().st_size > 1000
+    assert "Что не так" in (tmp_path / "out" / "report.html").read_text(encoding="utf-8")
