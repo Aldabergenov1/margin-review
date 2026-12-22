@@ -80,6 +80,16 @@ def test_unusable_input_is_a_clear_error(raw):
         mr.parse_review(raw)
 
 
+def test_merged_reviews_are_renumbered():
+    def review(title):
+        return mr.parse_review(json.dumps({"title": title, "summary": title, "issues": [
+            {"title": title, "problem": "[#1] [#1.1]", "marks": [{"page": 1, "kind": "wrong", "note": "[#1.1]"}]}]}))[0]
+    merged = mr.merge_reviews([review("a"), review("b")])
+    assert [m.label for m in merged.marks] == ["1.1", "2.1"]
+    assert merged.issues[1].problem == "[#1] [#2.1]" and merged.marks[1].note == "[#2.1]"
+    assert merged.title == "a" and merged.summary == "a\n\nb"
+
+
 # ---- finding quotes
 
 def test_every_example_quote_is_exact(sample):

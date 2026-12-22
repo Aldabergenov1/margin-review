@@ -56,6 +56,40 @@ python margin_review.py paper.pdf review.json
 The script uses a Chromium-based browser to typeset the notes. It takes the one from Playwright, Chrome
 or Edge, and if there is none, downloads a headless Chromium once (about 140 MB on Windows).
 
+## Checking the references
+
+`check_sources.py` looks up every entry of the reference list, without a language model:
+
+```
+uv run https://raw.githubusercontent.com/Aldabergenov1/margin-review/main/check_sources.py paper.pdf
+```
+
+![Notes next to references with wrong identifiers, wrong authors and a dead link](docs/sources.png)
+
+*A made-up page with planted mistakes: [examples/references.pdf](examples/references.pdf).*
+
+It reports identifiers that do not exist or lead to another paper, authors that do not match, dead links,
+citations without an entry, entries nobody cites, and duplicates. Two files appear in `paper-review/`:
+
+| File | Use |
+|---|---|
+| `sources.json` | the findings as a review. Print them in the margin together with your own: `margin_review.py paper.pdf review.json sources.json`, or alone. Written only if something was found |
+| `sources.md` | every source with its database record and the sentences that cite it |
+
+**Does the source support the claim?** A database cannot tell. Attach `sources.md` to the chatbot along with
+the PDF and PROMPT.md, and it will compare the sentences with the sources it can open. Prefer a chatbot with
+web search.
+
+What to keep in mind:
+
+- "Not found in the databases" is a reason to look, not a verdict. Books, theses and new papers are often
+  missing. A database that did not answer gives "could not be checked", never a finding.
+- Lists in the styles `[1]`, `1.`, `[ABC+24]` and author-year are recognized. Superscript citation numbers are not:
+  for them only the entries are checked.
+- [OpenAlex](https://openalex.org) has a daily limit, roughly a hundred title searches without a key. Entries with a DOI
+  or an arXiv number do not use it up. A free key goes into the variable `OPENALEX_API_KEY`.
+- `--lang ru` writes the notes in Russian, `--offline` only compares the citations with the list.
+
 ## When a quote is not found
 
 Chatbots sometimes misquote or invent a passage. The script looks for each quote like this:
@@ -93,6 +127,7 @@ git clone https://github.com/Aldabergenov1/margin-review ~/.claude/skills/margin
 | `--no-report` | only the annotated PDF |
 | `--browser PATH` | use this Chromium-based browser (also `MARGIN_REVIEW_BROWSER`) |
 | `-` as the review | read the JSON from stdin |
+| several JSON files | are joined into one review |
 
 The format of the JSON is described in [PROMPT.md](PROMPT.md), with a complete example in
 [examples/review.json](examples/review.json). Interface labels are in English or Russian, chosen by
@@ -110,10 +145,13 @@ of the script.
 
 ## Privacy
 
-The script works on your computer and does not upload the document. It downloads only KaTeX, from
+`margin_review.py` works on your computer and does not upload the document. It downloads only KaTeX, from
 jsDelivr; without a network the notes are still built, with formulas shown as LaTeX source. What you attach
 to a chatbot is covered by that service's terms, which matters for unpublished work and papers under
 peer review.
+
+`check_sources.py` sends titles, DOIs and arXiv numbers from the reference list to arXiv, doi.org, OpenAlex and
+Crossref, and opens the links in it. The text of the document is not sent. `--offline` sends nothing.
 
 ## Development
 

@@ -9,7 +9,7 @@
 # ///
 """Turn a PDF and a review.json into a PDF with review notes in the margin.
 
-    uv run margin_review.py paper.pdf review.json
+    uv run margin_review.py paper.pdf review.json [sources.json ...]
 
 The JSON can come from any chatbot, any agent or a human: see PROMPT.md.
 This script never calls a language model.
@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pymupdf
@@ -254,6 +254,21 @@ def parse_review(text: str) -> tuple[Review, list[str]]:
         labels.update({k: str(v) for k, v in custom.items() if k in labels})
     return Review(title=_text(data, "title") or "Review", summary=_text(data, "summary"),
                   labels=labels, lang=lang if lang.isalpha() else "en", issues=issues), warnings
+
+
+def merge_reviews(reviews: list[Review]) -> Review:
+    """One review with the issues of all, renumbered. Title, language and labels come from the first."""
+    first, issues = reviews[0], []
+    for r in reviews:
+        shift = len(issues)
+
+        def moved(text: str) -> str:
+            return re.sub(r"\[#(\d+)\.(\d+)\]", lambda m: f"[#{int(m[1]) + shift}.{m[2]}]", text)
+
+        issues += [replace(i, id=i.id + shift, problem=moved(i.problem), fix=moved(i.fix),
+                           marks=[replace(m, issue=m.issue + shift, note=moved(m.note)) for m in i.marks])
+                   for i in r.issues]
+    return replace(first, issues=issues, summary="\n\n".join(r.summary for r in reviews if r.summary))
 
 
 # ---------------------------------------------------------------- finding quotes
@@ -843,7 +858,7 @@ def print_placements(placements: list[Placement]) -> None:
 
 def run(args) -> int:
     """Exit code: 0 done, 1 quotes are missing (--check, --strict), 2 unusable input."""
-    raw = sys.stdin.read() if args.review == "-" else Path(args.review).read_text(encoding="utf-8-sig")
+    raw = [(name, sys.stdin.read() if name == "-" else Path(name).read_text(encoding="utf-8-sig")) for name in args.review]
     pdf = Path(args.pdf)
     outdir = Path(args.output) if args.output else pdf.with_name(f"{pdf.stem}-review")
     prompt_file = outdir / "fix-prompt.txt"
@@ -854,12 +869,17 @@ def run(args) -> int:
         prompt_file.write_text(prompt, encoding="utf-8")
         print(f"  paste this into the same chat to get a corrected JSON: {prompt_file}")
 
-    try:
-        review, warnings = parse_review(raw)
-    except ReviewError as e:
-        print(f"error: {e}")
-        save_prompt(format_fix_prompt(str(e)))
-        return 2
+    reviews, warnings = [], []
+    for name, text in raw:
+        try:
+            review, guessed = parse_review(text)
+        except ReviewError as e:
+            print(f"error: {name}: {e}")
+            save_prompt(format_fix_prompt(str(e)))
+            return 2
+        reviews.append(review)
+        warnings += [f"{name}: {w}" for w in guessed]
+    review = merge_reviews(reviews)
     if not any(t.chars for t in doc.texts):
         warnings.append("this PDF has no text layer (a scan?), quotes cannot be located. "
                         "Run OCR first, for example: ocrmypdf in.pdf out.pdf")
@@ -894,7 +914,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="margin-review", description="PDF + review.json -> PDF with review notes in the margin.")
     ap.add_argument("pdf", help="the document that was reviewed")
-    ap.add_argument("review", help='the JSON from your chatbot or agent, "-" for stdin')
+    ap.add_argument("review", nargs="+", help='the JSON from your chatbot or agent, "-" for stdin; '
+                                              "several files, such as sources.json, are joined")
     ap.add_argument("-o", "--output", help="output folder (default: <pdf name>-review next to the PDF)")
     ap.add_argument("--check", action="store_true", help="only check that every quote is found, build nothing")
     ap.add_argument("--strict", action="store_true", help="build nothing if a quote is not found")

@@ -20,6 +20,22 @@ If no PDF is attached, ask for it and stop.
 Write the review in the language the user is talking to you in, unless they ask for another one.
 Keep quotes and suggested replacement text in the language of the document.
 
+## Checking the sources
+
+Do this only if a file `sources.md` is attached or the user asks for it. `sources.md` lists every reference with
+its database record and the sentences that cite it.
+
+1. Start with the sentences that carry the argument: numbers, "X showed that...", claims that something is
+   the first or the best.
+2. Open the source if you can, at least its abstract. Compare: does it say this, about the same thing, with the
+   same numbers and conditions?
+3. Report a mismatch as an ordinary issue. `quote` is a piece of the citing sentence without the citation itself, `page` is
+   the page given in `sources.md`. In `note` write what the source says, and what you read: the full text or only
+   the abstract.
+4. If you could not open a source, do not judge the claim from memory. List such sources in `summary`.
+5. Never say that a source does not exist because you do not know it. Problems with identifiers, links and missing
+   entries are already reported by the script, do not repeat them.
+
 ## Output
 
 Return **only the JSON**, in one ```json code block (or as a file `review.json` if you can create
