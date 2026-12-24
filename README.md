@@ -33,6 +33,7 @@ The result is in `paper-review/`:
 |---|---|
 | `paper_annotated.pdf` | your PDF with highlights and a margin full of notes |
 | `report.pdf`, `report.html` | issues by severity: screenshots, what is wrong, how to fix it |
+| `verify.md` | a task for a second opinion that removes false findings, see below |
 | `fix-prompt.txt` | appears only if some quotes were not found, see below |
 
 To try it without a chatbot, clone the repository and run it on the sample, a made-up note with
@@ -55,6 +56,22 @@ python margin_review.py paper.pdf review.json
 
 The script uses a Chromium-based browser to typeset the notes. It takes the one from Playwright, Chrome
 or Edge, and if there is none, downloads a headless Chromium once (about 140 MB on Windows).
+
+## Removing false findings
+
+Chatbots invent problems: they misread a character in the page image, or call a correct citation wrong. Two things help.
+
+**The script refutes invented typos.** For a claim about characters the chatbot has to give the faulty text in the
+field `typo`. If the PDF does not contain it, or the field is empty in a cosmetic finding, the note is left out and listed in
+the terminal. In a scan the text comes from OCR and proves nothing, so there such notes are only flagged.
+
+**A second opinion removes the rest.** Attach the PDF and `verify.md` to a *new* chat, better with another model, and
+write: *Do the task in verify.md.* The file holds the review, the exact text of the PDF and instructions to refute every
+finding. Save the JSON from the answer and run the script again. It must be a new chat: in the old one the model tends to
+defend what it wrote. Until this is done, the PDF and the report carry the line "Draft: nobody has tried to refute these
+notes yet".
+
+Some false findings will survive this, so read the notes before you send them to anyone.
 
 ## Checking the references
 
@@ -122,8 +139,8 @@ git clone https://github.com/Aldabergenov1/margin-review ~/.claude/skills/margin
 | Option | Effect |
 |---|---|
 | `-o DIR` | output folder |
-| `--check` | only check the quotes; exit code 1 if any is missing |
-| `--strict` | build nothing if a quote is missing |
+| `--check` | only check the quotes and typos; exit code 1 if any is missing or refuted |
+| `--strict` | build nothing if a quote is missing or a typo is refuted |
 | `--no-report` | only the annotated PDF |
 | `--browser PATH` | use this Chromium-based browser (also `MARGIN_REVIEW_BROWSER`) |
 | `-` as the review | read the JSON from stdin |

@@ -126,6 +126,13 @@ def test_invented_quote_is_missing(sample):
     assert m.status == "missing" and not m.rects
 
 
+@pytest.mark.parametrize("typo, status", [
+    ("the scheme is stab1e whenever", "refuted"), ("n0 linear solver", "refuted"), ("(G reater", "refuted"),
+    ("the scheme is stable whenever", "exact"), ("needs no linear  solver", "exact"), ("", "exact")])
+def test_claimed_typo_is_compared_with_the_text(sample, typo, status):
+    assert locate(sample, page=2, quote="the scheme is stable whenever", typo=typo).status == status
+
+
 def test_equation_box(sample):
     m = locate(sample, page=1, equation="3")
     assert m.status == "exact"
@@ -251,6 +258,66 @@ def test_broken_browser_does_not_trigger_a_download(monkeypatch):
     monkeypatch.setattr(mr.subprocess, "run", lambda *a, **k: pytest.fail("download started"))
     with pytest.raises(mr.BrowserError, match="missing dependencies"):
         mr.launch(Playwright, None)
+
+
+def test_refuted_marks_are_left_out(tmp_path, capsys):
+    good = {"page": 1, "kind": "wrong", "quote": "needs no linear solver", "note": "goodnote"}
+    bad = {"page": 1, "kind": "wrong", "quote": "needs no linear solver", "note": "badnote", "typo": "n0 linear"}
+    f, out = tmp_path / "r.json", tmp_path / "out"
+    f.write_text(json.dumps({"issues": [{"title": "mixed", "severity": "minor", "marks": [bad, good]},
+                                        {"title": "invented", "severity": "cosmetic", "marks": [bad]}]}), encoding="utf-8")
+    assert mr.main([str(SAMPLE), str(f), "-o", str(out), "--check"]) == 1
+    assert mr.main([str(SAMPLE), str(f), "-o", str(out)]) == 0
+    text = pymupdf.open(out / "sample_annotated.pdf")[0].get_text()
+    assert "goodnote" in text and "1.2" in text and "badnote" not in text
+    assert "invented" not in (out / "report.html").read_text(encoding="utf-8")
+    assert "n0 linear" in (out / "fix-prompt.txt").read_text(encoding="utf-8")
+
+
+def test_cosmetic_finding_needs_the_faulty_text(sample):
+    quote = "the scheme is stable whenever"
+    assert locate(sample, page=2, quote=quote, cosmetic=True).status == "refuted"
+    assert locate(sample, page=2, quote=quote, cosmetic=True, kind="context").status == "exact"
+    assert locate(sample, page=2, quote=quote, cosmetic=True, typo="is stable whenever").status == "exact"
+
+
+@pytest.mark.parametrize("note, unproven", [
+    ("Missing closing parenthesis.", True), ("Опечатка в слове.", True), ("The limit is 1/2.", False)])
+def test_claims_about_characters_without_proof_are_flagged(sample, note, unproven):
+    assert locate(sample, page=2, quote="the scheme is stable whenever", note=note).unproven == unproven
+
+
+def test_typos_are_not_refuted_by_the_text_of_a_scan(tmp_path):
+    src = pymupdf.open(SAMPLE)
+    scan = pymupdf.open()
+    page = scan.new_page(width=src[0].rect.width, height=src[0].rect.height)
+    page.insert_image(page.rect, pixmap=src[0].get_pixmap(dpi=40))
+    page.insert_text((100, 100), "words that OCR has read", render_mode=3)
+    scan.save(tmp_path / "scan.pdf")
+    doc = mr.Document(tmp_path / "scan.pdf")
+    m = locate(doc, quote="words that OCR has read", typo="w0rds that")
+    assert doc.scanned and m.status == "exact" and m.unproven
+    assert not mr.Document(SAMPLE).scanned
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_unverified_review_is_marked_as_a_draft(tmp_path, verified):
+    f = tmp_path / "r.json"
+    f.write_text(json.dumps({"language": "ru", "verified": verified, "issues": [{"title": "t", "severity": "minor", "marks": [
+        {"page": 1, "kind": "wrong", "quote": "needs no linear solver", "note": "n"}]}]}), encoding="utf-8")
+    assert mr.main([str(SAMPLE), str(f), "-o", str(tmp_path / "out")]) == 0
+    text = pymupdf.open(tmp_path / "out" / "sample_annotated.pdf")[0].get_text()
+    assert ("Черновик" in text) != verified
+    assert ("Черновик" in (tmp_path / "out" / "report.html").read_text(encoding="utf-8")) != verified
+
+
+def test_verify_file_holds_the_review_and_the_text(tmp_path):
+    assert mr.main([str(SAMPLE), str(REVIEW), "-o", str(tmp_path), "--check"]) == 0
+    text = (tmp_path / "verify.md").read_text(encoding="utf-8")
+    again = mr.parse_review(text)[0]
+    original = mr.parse_review(REVIEW.read_text(encoding="utf-8"))[0]
+    assert again.issues == original.issues
+    assert "--- page 2 ---" in text and "the error drops by a factor of two" in text.partition("# Text of the PDF")[2]
 
 
 def test_full_run_cyrillic_missing_quote_and_long_note(tmp_path):

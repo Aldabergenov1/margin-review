@@ -1,6 +1,7 @@
 {
   "title": "Review of “An explicit scheme for the heat equation”",
   "language": "en",
+  "verified": true,
   "summary": "The stability limit is wrong by a factor of two, and the recommendation to use $r = 0.8$ follows from it: that computation blows up. The order of accuracy in time is overstated in the abstract, and Table 1 is misread. Fix the stability section first.",
   "issues": [
     {

@@ -17,6 +17,19 @@ If no PDF is attached, ask for it and stop.
    long list of guesses. If you are not sure, say so in the note.
 5. Sort the issues by severity, the worst first.
 
+### Where reviews go wrong
+
+- **Characters.** Page images are easy to misread: 0 and O, l and 1, a closing bracket, a Greek letter, a thin symbol.
+  Report such a typo only if you have checked it in the text of the PDF or in a strong zoom, and fill in `typo`.
+  The script compares it with the exact text and throws out what is not there.
+- **Text extraction.** Broken formulas, lost indices and merged table cells come from the extraction and are not errors of
+  the document.
+- **Citations.** Do not call a citation wrong because the title differs from the name of a dataset or model: they are
+  often published with a paper under another name. Open the source, or leave it out.
+- **Figures.** Read the legend entry by entry. A label of one curve says nothing about the others.
+- **Contradictions.** Before reporting one, look for the harmless explanation: rounding, MB and MiB, a sentence about
+  only one of the items. A place that turns out to be consistent is not a finding.
+
 Write the review in the language the user is talking to you in, unless they ask for another one.
 Keep quotes and suggested replacement text in the language of the document.
 
@@ -90,6 +103,7 @@ files). No text before or after it.
 | `quote` | Text copied from that page. See the rules below |
 | `equation` | Instead of `quote`, for a numbered display equation: its number, for example `"(4)"` |
 | `note` | What the reader sees in the margin: 1 to 4 sentences that make sense on their own |
+| `typo` | Required for every `wrong` mark of a `cosmetic` issue and for any note about a wrong, missing or extra character; without it the note is not printed. The faulty text as it is printed, with a word or two on both sides. For a missing bracket `"typo": "(see Section 2 This"`, for a wrong letter `"typo": "github.com/usernarne"` |
 | `occurrence` | Optional. 2 if you mean the second match of the quote on the page, and so on |
 
 ## Rules for quotes

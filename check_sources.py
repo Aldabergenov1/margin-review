@@ -703,7 +703,7 @@ def make_review(results: list[Result], lost: list, lang: str) -> dict:
             listed = "\n".join(f"- [#{i}] {m['note']}" for i, m in enumerate(found, 1))
             issues.append({"severity": severity, "title": f"{title}: {len(found)}", "problem": listed, "fix": fix, "marks": found})
     count = Counter(r.status for r in results)
-    return {"title": t["title"], "language": lang, "issues": issues, "summary": t["summary"].format(
+    return {"title": t["title"], "language": lang, "verified": True, "issues": issues, "summary": t["summary"].format(
         n=len(results), ok=count["ok"], unknown=count["unknown"], bad=len(results) - count["ok"] - count["unknown"])}
 
 
